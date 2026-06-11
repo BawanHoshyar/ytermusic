@@ -96,6 +96,48 @@ pub fn get_continuation(value: &Value) -> Option<Continuation> {
     })
 }
 
+/// Continuation token used by the radio/autoplay (`next`) endpoint. Same shape
+/// as `nextContinuationData` but under a different key.
+pub fn get_radio_continuation(value: &Value) -> Option<Continuation> {
+    let data = value.get("nextRadioContinuationData")?;
+    let continuation = data.get("continuation").and_then(Value::as_str)?;
+    let click_tracking_params = data.get("clickTrackingParams").and_then(Value::as_str)?;
+    Some(Continuation {
+        continuation: continuation.to_string(),
+        click_tracking_params: click_tracking_params.to_string(),
+    })
+}
+
+/// Extracts a song from a `playlistPanelVideoRenderer` (the item type returned
+/// by the radio/autoplay `next` endpoint).
+pub(crate) fn get_radio_video(value: &Value) -> Option<YoutubeMusicVideoRef> {
+    let object = value.as_object()?;
+    let video_id = object.get("videoId").and_then(Value::as_str)?;
+    // playlistPanelVideoRenderer always carries both a title and a byline; this
+    // pair distinguishes it from the many other nodes the crawler visits.
+    let title = get_text(object.get("title")?, false, false)?;
+    let byline = object
+        .get("longBylineText")
+        .or_else(|| object.get("shortBylineText"))
+        .and_then(|x| get_text(x, false, false))
+        .unwrap_or_default();
+    // Byline is usually "Author • Album • Views".
+    let mut parts = byline.split(" • ");
+    let author = parts.next().unwrap_or_default().trim().to_string();
+    let album = parts.next().unwrap_or_default().trim().to_string();
+    let duration = object
+        .get("lengthText")
+        .and_then(|x| get_text(x, false, false))
+        .unwrap_or_default();
+    Some(YoutubeMusicVideoRef {
+        title,
+        author,
+        album,
+        video_id: video_id.to_string(),
+        duration,
+    })
+}
+
 pub fn get_playlist_search(value: &Value) -> Option<YoutubeMusicPlaylistRef> {
     let browse_id = &value
         .get("navigationEndpoint")

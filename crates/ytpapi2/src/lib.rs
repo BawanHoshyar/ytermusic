@@ -6,7 +6,7 @@ use std::{
 
 use json_extractor::{
     extract_playlist_info, from_json, get_continuation, get_playlist, get_playlist_search,
-    get_video, get_video_from_album, Continuation,
+    get_radio_continuation, get_radio_video, get_video, get_video_from_album, Continuation,
 };
 use log::{debug, error, trace};
 pub use reqwest::header::HeaderMap;
@@ -313,6 +313,76 @@ impl YoutubeMusicInstance {
             .await
             .map_err(YoutubeMusicError::RequestError)
     }
+    async fn next_raw(&self, video_id: &str, playlist_id: &str) -> Result<String> {
+        trace!("Next (radio) {video_id} / {playlist_id}");
+        let url = format!(
+            "https://music.youtube.com/youtubei/v1/next?key={}&prettyPrint=false",
+            self.innertube_api_key
+        );
+        let body = match &self.account_id {
+            Some(id) => format!(
+                r#"{{"context":{{"client":{{"clientName":"WEB_REMIX","clientVersion":"{}"}},"user":{{"onBehalfOfUser":"{id}"}}}},"videoId":"{video_id}","playlistId":"{playlist_id}","isAudioOnly":true,"enablePersistentPlaylistPanel":true,"params":"wAEB"}}"#,
+                self.client_version
+            ),
+            None => format!(
+                r#"{{"context":{{"client":{{"clientName":"WEB_REMIX","clientVersion":"{}"}}}},"videoId":"{video_id}","playlistId":"{playlist_id}","isAudioOnly":true,"enablePersistentPlaylistPanel":true,"params":"wAEB"}}"#,
+                self.client_version
+            ),
+        };
+        self.client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header(
+                "Authorization",
+                format!("SAPISIDHASH {}", self.compute_sapi_hash()),
+            )
+            .header("X-Origin", "https://music.youtube.com")
+            .header("Cookie", &self.cookies)
+            .body(body)
+            .send()
+            .await
+            .map_err(YoutubeMusicError::RequestError)?
+            .text()
+            .await
+            .map_err(YoutubeMusicError::RequestError)
+    }
+    async fn next_continuation_raw(&self, continuation: &Continuation) -> Result<String> {
+        let Continuation {
+            continuation,
+            click_tracking_params,
+        } = continuation;
+        trace!("Next continuation {continuation}");
+        let url = format!(
+            "https://music.youtube.com/youtubei/v1/next?ctoken={continuation}&continuation={continuation}&type=next&itct={click_tracking_params}&key={}&prettyPrint=false",
+            self.innertube_api_key
+        );
+        let body = match &self.account_id {
+            Some(id) => format!(
+                r#"{{"context":{{"client":{{"clientName":"WEB_REMIX","clientVersion":"{}"}},"user":{{"onBehalfOfUser":"{id}"}}}}}}"#,
+                self.client_version
+            ),
+            None => format!(
+                r#"{{"context":{{"client":{{"clientName":"WEB_REMIX","clientVersion":"{}"}}}}}}"#,
+                self.client_version
+            ),
+        };
+        self.client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header(
+                "Authorization",
+                format!("SAPISIDHASH {}", self.compute_sapi_hash()),
+            )
+            .header("X-Origin", "https://music.youtube.com")
+            .header("Cookie", &self.cookies)
+            .body(body)
+            .send()
+            .await
+            .map_err(YoutubeMusicError::RequestError)?
+            .text()
+            .await
+            .map_err(YoutubeMusicError::RequestError)
+    }
     async fn browse_raw(
         &self,
         endpoint_route: &str,
@@ -518,6 +588,49 @@ impl YoutubeMusicInstance {
             }
         }
         Ok(SearchResults { playlists, videos })
+    }
+
+    /// Fetches the YouTube Music radio/autoplay queue seeded from a single
+    /// video, i.e. the "similar songs" the app would play next on its own.
+    /// Returns the queued songs with the seed track removed and duplicates
+    /// dropped.
+    pub async fn get_radio(
+        &self,
+        video_id: &str,
+        mut n_continuations: usize,
+    ) -> Result<Vec<YoutubeMusicVideoRef>> {
+        let playlist_id = format!("RDAMVM{video_id}");
+        let response = self.next_raw(video_id, &playlist_id).await?;
+        let radio_json: Value =
+            serde_json::from_str(&response).map_err(YoutubeMusicError::SerdeJson)?;
+        if radio_json.get("error").is_some() {
+            error!("Error in get_radio ({video_id})");
+            error!("{radio_json:?}");
+            return Err(YoutubeMusicError::YoutubeMusicError(radio_json));
+        }
+        let mut videos = from_json(&radio_json, get_radio_video)?;
+        let mut continuations = from_json(&radio_json, get_radio_continuation)?;
+
+        while n_continuations > 0 {
+            let Some(continuation) = continuations.pop() else {
+                break;
+            };
+            n_continuations -= 1;
+            let response = self.next_continuation_raw(&continuation).await?;
+            let radio_json: Value =
+                serde_json::from_str(&response).map_err(YoutubeMusicError::SerdeJson)?;
+            if radio_json.get("error").is_some() {
+                break;
+            }
+            continuations.extend(from_json(&radio_json, get_radio_continuation)?);
+            videos.extend(from_json(&radio_json, get_radio_video)?);
+        }
+
+        // Drop the seed track and any duplicates.
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(video_id.to_string());
+        videos.retain(|v| seen.insert(v.video_id.clone()));
+        Ok(videos)
     }
 }
 

@@ -3,15 +3,16 @@ use flume::{Receiver, Sender};
 use log::{error, info};
 use once_cell::sync::Lazy;
 use structures::performance::STARTUP_TIME;
-use term::{Manager, ManagerMessage};
+use term::{Manager, ManagerMessage, Screens};
 use tokio::select;
+use ytpapi2::{HeaderMap, HeaderValue, YoutubeMusicInstance};
 
 use std::{
     future::Future,
     panic,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::RwLock,
+    sync::{Arc, RwLock},
 };
 use systems::{logger::init, player::player_system};
 
@@ -259,17 +260,71 @@ async fn app_start_main(updater_r: Receiver<ManagerMessage>, updater_s: Sender<M
     // Spawn the downloader system
     DOWNLOAD_MANAGER.spawn_system(ShutdownSignal, download_manager_handler(sa.clone()));
     STARTUP_TIME.log("Spawned system task");
-    tasks::last_playlist::spawn_last_playlist_task(updater_s.clone());
-    STARTUP_TIME.log("Spawned last playlist task");
-    // Spawn the API task
-    tasks::api::spawn_api_task(updater_s.clone());
-    STARTUP_TIME.log("Spawned api task");
     // Spawn the database getter task
-    tasks::local_musics::spawn_local_musics_task(updater_s);
+    tasks::local_musics::spawn_local_musics_task();
+
+    // Build the shared YouTube Music client used for search and autoplay/radio.
+    let api = build_api(&updater_s).await;
+    STARTUP_TIME.log("Built API client");
 
     STARTUP_TIME.log("Running manager");
-    let mut manager = Manager::new(sa, player).await;
+    let mut manager = Manager::new(sa, player, api).await;
     manager.run(&updater_r).unwrap();
+}
+
+fn cookies_expired_message() -> String {
+    let (Ok((_, path)) | Err((_, path))) = get_header_file();
+    format!(
+        "The `{}` file is not configured correctly. \nThe cookies are expired or invalid.",
+        path.display()
+    )
+}
+
+/// Creates the shared YouTube Music client from auto-loaded cookies or the
+/// `headers.txt` file. On invalid/expired credentials it surfaces the error on
+/// the DeviceLost screen and quits; other errors leave the app running without
+/// online search/radio.
+async fn build_api(updater_s: &Sender<ManagerMessage>) -> Option<Arc<YoutubeMusicInstance>> {
+    let result = if let Some(cookies) = try_get_cookies() {
+        let mut headermap = HeaderMap::new();
+        headermap.insert("cookie", HeaderValue::from_str(&cookies).unwrap());
+        headermap.insert(
+            "user-agent",
+            HeaderValue::from_static("Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"),
+        );
+        YoutubeMusicInstance::new(headermap, None).await
+    } else {
+        YoutubeMusicInstance::from_header_file(get_header_file().unwrap().1.as_path()).await
+    };
+    match result {
+        Ok(api) => Some(Arc::new(api)),
+        Err(e) => {
+            match &e {
+                ytpapi2::YoutubeMusicError::NoCookieAttribute
+                | ytpapi2::YoutubeMusicError::NoSapsidInCookie
+                | ytpapi2::YoutubeMusicError::InvalidCookie(_)
+                | ytpapi2::YoutubeMusicError::NeedToLogin
+                | ytpapi2::YoutubeMusicError::CantFindInnerTubeApiKey(_)
+                | ytpapi2::YoutubeMusicError::CantFindInnerTubeClientVersion(_)
+                | ytpapi2::YoutubeMusicError::CantFindVisitorData(_)
+                | ytpapi2::YoutubeMusicError::IoError(_) => {
+                    error!("{}", cookies_expired_message());
+                    error!("{e:?}");
+                    updater_s
+                        .send(
+                            ManagerMessage::Error(
+                                cookies_expired_message(),
+                                Box::new(Some(ManagerMessage::Quit)),
+                            )
+                            .pass_to(Screens::DeviceLost),
+                        )
+                        .unwrap();
+                }
+                e => error!("{e:?}"),
+            }
+            None
+        }
+    }
 }
 
 fn app_start() {

@@ -2,10 +2,8 @@ pub mod device_lost;
 pub mod item_list;
 pub mod list_selector;
 pub mod music_player;
-pub mod playlist;
-pub mod playlist_view;
 pub mod search;
-pub mod vertical_gauge;
+pub mod visualizer;
 
 use std::{
     io::{self},
@@ -22,15 +20,14 @@ use crossterm::{
 };
 use flume::{Receiver, Sender};
 use ratatui::{backend::CrosstermBackend, layout::Rect, Frame, Terminal};
-use ytpapi2::YoutubeMusicVideoRef;
+use std::sync::Arc;
+use ytpapi2::YoutubeMusicInstance;
 
 use crate::{
     is_shutdown_sent, shutdown, structures::sound_action::SoundAction, systems::player::PlayerState,
 };
 
-use self::{device_lost::DeviceLost, item_list::ListItem, playlist::Chooser, search::Search};
-
-use crate::term::playlist_view::PlaylistView;
+use self::{device_lost::DeviceLost, search::Search};
 
 // A trait to handle the different screens
 pub trait Screen {
@@ -53,15 +50,11 @@ pub enum EventResponse {
 pub enum ManagerMessage {
     Error(String, Box<Option<ManagerMessage>>),
     PassTo(Screens, Box<ManagerMessage>),
-    Inspect(String, Screens, Vec<YoutubeMusicVideoRef>),
     ChangeState(Screens),
     SearchFrom(Screens),
     PlayerFrom(Screens),
-    #[allow(dead_code)]
-    PlaylistFrom(Screens),
     RestartPlayer,
     Quit,
-    AddElementToChooser((String, Vec<YoutubeMusicVideoRef>)),
 }
 
 impl ManagerMessage {
@@ -78,39 +71,29 @@ impl ManagerMessage {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Screens {
     MusicPlayer = 0x0,
-    Playlist = 0x1,
     Search = 0x2,
     DeviceLost = 0x3,
-    PlaylistViewer = 0x4,
 }
 
 // The screen manager that handles the different screens
 pub struct Manager {
     music_player: PlayerState,
-    chooser: Chooser,
     search: Search,
     device_lost: DeviceLost,
     current_screen: Screens,
-    playlist_viewer: PlaylistView,
 }
 
 impl Manager {
-    pub async fn new(action_sender: Sender<SoundAction>, music_player: PlayerState) -> Self {
+    pub async fn new(
+        action_sender: Sender<SoundAction>,
+        mut music_player: PlayerState,
+        api: Option<Arc<YoutubeMusicInstance>>,
+    ) -> Self {
+        music_player.radio_api = api.clone();
         Self {
             music_player,
-            chooser: Chooser {
-                action_sender: action_sender.clone(),
-                goto: Screens::MusicPlayer,
-                item_list: ListItem::new(" Choose a playlist ".to_owned()),
-            },
-            playlist_viewer: PlaylistView {
-                sender: action_sender.clone(),
-                items: ListItem::new(" Playlist ".to_owned()),
-                goto: Screens::Playlist,
-                videos: Vec::new(),
-            },
-            search: Search::new(action_sender).await,
-            current_screen: Screens::Playlist,
+            search: Search::new(action_sender, api).await,
+            current_screen: Screens::Search,
             device_lost: DeviceLost(Vec::new(), None),
         }
     }
@@ -120,10 +103,8 @@ impl Manager {
     pub fn get_screen(&mut self, screen: Screens) -> &mut dyn Screen {
         match screen {
             Screens::MusicPlayer => &mut self.music_player,
-            Screens::Playlist => &mut self.chooser,
             Screens::Search => &mut self.search,
             Screens::DeviceLost => &mut self.device_lost,
-            Screens::PlaylistViewer => &mut self.playlist_viewer,
         }
     }
     pub fn set_current_screen(&mut self, screen: Screens) {
@@ -169,11 +150,6 @@ impl Manager {
                 self.music_player.goto = e;
                 self.set_current_screen(Screens::MusicPlayer);
             }
-            ManagerMessage::PlaylistFrom(e) => {
-                self.current_screen().close(Screens::Playlist);
-                self.chooser.goto = e;
-                self.set_current_screen(Screens::Playlist);
-            }
             e => {
                 return self.handle_manager_message(ManagerMessage::PassTo(
                     Screens::DeviceLost,
@@ -199,7 +175,7 @@ impl Manager {
         let mut terminal = Terminal::new(backend)?;
 
         // create app and run it
-        let tick_rate = Duration::from_millis(250);
+        let tick_rate = Duration::from_millis(100);
 
         let mut last_tick = Instant::now();
         'a: loop {
@@ -279,14 +255,6 @@ pub fn split_y(f: Rect, end_size: u16) -> [Rect; 2] {
     let mut rectprogress = f;
     rectprogress.y += rectprogress.height.saturating_sub(end_size);
     rectprogress.height = end_size;
-    [rectlistvol, rectprogress]
-}
-pub fn split_x(f: Rect, end_size: u16) -> [Rect; 2] {
-    let mut rectlistvol = f;
-    rectlistvol.width = rectlistvol.width.saturating_sub(end_size);
-    let mut rectprogress = f;
-    rectprogress.x += rectprogress.width.saturating_sub(end_size);
-    rectprogress.width = end_size;
     [rectlistvol, rectprogress]
 }
 

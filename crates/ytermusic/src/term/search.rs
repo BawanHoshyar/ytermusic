@@ -10,24 +10,19 @@ use ratatui::{
     Frame,
 };
 use tokio::task::JoinHandle;
-use ytpapi2::{
-    HeaderMap, HeaderValue, SearchResults, YoutubeMusicInstance, YoutubeMusicPlaylistRef,
-    YoutubeMusicVideoRef,
-};
+use ytpapi2::{SearchResults, YoutubeMusicInstance, YoutubeMusicVideoRef};
 
 use crate::{
     consts::CONFIG,
-    get_header_file, run_service,
+    run_service,
     structures::sound_action::{download_manager_handler, SoundAction},
     systems::DOWNLOAD_MANAGER,
-    try_get_cookies,
     utils::{invert, to_bidi_string},
     ShutdownSignal, DATABASE,
 };
 
 use super::{
     item_list::{ListItem, ListItemAction},
-    playlist::format_playlist,
     split_y_start, EventResponse, ManagerMessage, Screen, Screens,
 };
 
@@ -43,14 +38,12 @@ pub struct Search {
 pub enum Status {
     Local(YoutubeMusicVideoRef),
     Unknown(YoutubeMusicVideoRef),
-    PlayList(YoutubeMusicPlaylistRef, Vec<YoutubeMusicVideoRef>),
 }
 impl ListItemAction for Status {
     fn render_style(&self, _: &str, selected: bool) -> Style {
         let k = match self {
             Self::Local(_) => CONFIG.player.text_next_style,
             Self::Unknown(_) => CONFIG.player.text_downloading_style,
-            Self::PlayList(_, _) => CONFIG.player.text_next_style,
         };
         if selected {
             invert(k)
@@ -58,6 +51,50 @@ impl ListItemAction for Status {
             k
         }
     }
+}
+
+/// Ranking weight for a search result: lower sorts higher. Prefers official
+/// catalog audio over plain user uploads, and demotes live takes, covers,
+/// remixes and similar — without dropping any of them from the results.
+fn ranking_penalty(video: &YoutubeMusicVideoRef) -> u8 {
+    let hay = format!("{} {}", video.title, video.author).to_lowercase();
+    // Whole-word match so "live" doesn't fire on "alive"/"believe".
+    let words: Vec<&str> = hay
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    const DEMOTE_WORDS: &[&str] = &[
+        "live",
+        "cover",
+        "covered",
+        "remix",
+        "karaoke",
+        "tribute",
+        "fanmade",
+        "concert",
+        "acoustic",
+        "instrumental",
+        "mashup",
+        "medley",
+        "reaction",
+        "slowed",
+        "reverb",
+        "nightcore",
+        "8d",
+    ];
+    const DEMOTE_PHRASES: &[&str] = &["sped up", "live at", "live in", "in concert"];
+    let demoted = DEMOTE_WORDS.iter().any(|w| words.contains(w))
+        || DEMOTE_PHRASES.iter().any(|p| hay.contains(p));
+
+    // Official YouTube Music catalog entries credit the artist with " • "
+    // separators and/or carry an album; user uploads usually have neither.
+    let official = video.author.contains('•') || !video.album.trim().is_empty();
+
+    let mut penalty: u8 = if official { 0 } else { 1 };
+    if demoted {
+        penalty += 2;
+    }
+    penalty
 }
 
 impl Screen for Search {
@@ -135,48 +172,25 @@ impl Screen for Search {
                     .search(&text.replace('\\', "\\\\").replace('\"', "\\\""), 0)
                     .await
                 {
-                    Ok(SearchResults {
-                        videos: e,
-                        playlists: p,
-                    }) => {
+                    Ok(SearchResults { videos: e, .. }) => {
+                        let mut ranked: Vec<(u8, (String, Status))> = Vec::new();
                         for video in e.into_iter() {
                             let id = video.video_id.clone();
-                            item.push((
-                                format!(" {} ", to_bidi_string(&video.to_string())),
+                            let penalty = ranking_penalty(&video);
+                            let display = format!(" {} ", to_bidi_string(&video.to_string()));
+                            let status =
                                 if DATABASE.read().unwrap().iter().any(|x| x.video_id == id) {
                                     Status::Local(video)
                                 } else {
                                     Status::Unknown(video)
-                                },
-                            ));
-                        }
-                        for playlist in p.into_iter() {
-                            let api = api.clone();
-                            let items = items.clone();
-                            run_service(async move {
-                                match api.get_playlist(&playlist, 0).await {
-                                    Ok(e) => {
-                                        if e.is_empty() {
-                                            return;
-                                        }
-                                        items.write().unwrap().add_element((
-                                            format_playlist(
-                                                &format!(
-                                                    " [P] {} ({})",
-                                                    to_bidi_string(&playlist.name),
-                                                    to_bidi_string(&playlist.subtitle)
-                                                ),
-                                                &e,
-                                            ),
-                                            Status::PlayList(playlist, e),
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        error!("{e:?}");
-                                    }
                                 };
-                            });
+                            ranked.push((penalty, (display, status)));
                         }
+                        // Stable sort keeps YouTube's order within each tier, so
+                        // official audio rises above covers/live while they stay
+                        // in the results.
+                        ranked.sort_by_key(|(penalty, _)| *penalty);
+                        item.extend(ranked.into_iter().map(|(_, entry)| entry));
                     }
                     Err(e) => {
                         error!("{e:?}");
@@ -224,7 +238,10 @@ impl Screen for Search {
     }
 }
 impl Search {
-    pub async fn new(action_sender: Sender<SoundAction>) -> Self {
+    pub async fn new(
+        action_sender: Sender<SoundAction>,
+        api: Option<Arc<YoutubeMusicInstance>>,
+    ) -> Self {
         Self {
             text: String::new(),
             list: Arc::new(RwLock::new(ListItem::new(
@@ -232,46 +249,30 @@ impl Search {
             ))),
             goto: Screens::MusicPlayer,
             search_handle: None,
-            api: if let Some(cookies) = try_get_cookies() {
-                let mut headermap = HeaderMap::new();
-                headermap.insert(
-                    "cookie",
-                    HeaderValue::from_str(&cookies).unwrap(),
-                );
-                headermap.insert(
-                    "user-agent",
-                    HeaderValue::from_static("Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"),
-                );
-                YoutubeMusicInstance::new(headermap, None).await    //don't think we need a brand account for search
-            } else {
-                YoutubeMusicInstance::from_header_file(get_header_file().unwrap().1.as_path()).await
-            }
-                .ok()
-                .map(Arc::new),
+            api,
             action_sender,
         }
     }
 
     pub fn execute_status(&self, e: Status, modifiers: KeyModifiers) -> EventResponse {
-        match e {
-            Status::Local(e) | Status::Unknown(e) => {
-                self.action_sender
-                    .send(SoundAction::AddVideoUnary(e.clone()))
-                    .unwrap();
-                DOWNLOAD_MANAGER.start_task_unary(
-                    download_manager_handler(self.action_sender.clone()),
-                    e,
-                    ShutdownSignal,
-                );
-                if modifiers.contains(KeyModifiers::CONTROL) {
-                    EventResponse::None
-                } else {
-                    ManagerMessage::PlayerFrom(Screens::Playlist).event()
-                }
-            }
-            Status::PlayList(e, v) => ManagerMessage::Inspect(e.name, Screens::Search, v)
-                .pass_to(Screens::PlaylistViewer)
-                .event(),
+        let (Status::Local(e) | Status::Unknown(e)) = e;
+        DOWNLOAD_MANAGER.start_task_unary(
+            download_manager_handler(self.action_sender.clone()),
+            e.clone(),
+            ShutdownSignal,
+        );
+        if modifiers.contains(KeyModifiers::CONTROL) {
+            // Ctrl: append to the currently-playing queue, keep the radio going.
+            self.action_sender
+                .send(SoundAction::AddVideoUnary(e))
+                .unwrap();
+            EventResponse::None
+        } else {
+            // Plain: clear the queue, play this song, start a fresh radio.
+            self.action_sender
+                .send(SoundAction::StartRadio(e))
+                .unwrap();
+            ManagerMessage::PlayerFrom(Screens::Search).event()
         }
     }
 }

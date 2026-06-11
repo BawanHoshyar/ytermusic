@@ -28,11 +28,14 @@ pub enum SoundAction {
     Forward,
     Backward,
     Next(usize),
-    AddVideosToQueue(Vec<YoutubeMusicVideoRef>),
     AddVideoUnary(YoutubeMusicVideoRef),
     DeleteVideoUnary,
-    ReplaceQueue(Vec<YoutubeMusicVideoRef>),
     VideoStatusUpdate(String, MusicDownloadStatus),
+    /// Clear the queue and start a fresh autoplay radio seeded from this song.
+    StartRadio(YoutubeMusicVideoRef),
+    /// Append radio/autoplay songs to the end of the queue, skipping any
+    /// already present. Never touches the current position.
+    AddRadioContinuation(Vec<YoutubeMusicVideoRef>),
 }
 
 impl SoundAction {
@@ -75,21 +78,6 @@ impl SoundAction {
             }
             Self::VideoStatusUpdate(video, status) => {
                 player.music_status.insert(video, status);
-            }
-            Self::AddVideosToQueue(video) => {
-                let db = DATABASE.read().unwrap();
-                for v in video {
-                    Self::insert(
-                        player,
-                        v.video_id.clone(),
-                        if db.iter().any(|e| e.video_id == v.video_id) {
-                            MusicDownloadStatus::Downloaded
-                        } else {
-                            MusicDownloadStatus::NotDownloaded
-                        },
-                    );
-                    player.list.push(v)
-                }
             }
             Self::Previous(a) => {
                 player.set_relative_current(-(a as isize));
@@ -165,14 +153,35 @@ impl SoundAction {
                     Err(e) => error!("Error deleting MP4 video file: {}", e),
                 }
             }
-            Self::ReplaceQueue(videos) => {
-                player.list.truncate(player.current + 1);
+            Self::StartRadio(video) => {
                 DOWNLOAD_MANAGER.clean(
                     ShutdownSignal,
                     download_manager_handler(player.soundaction_sender.clone()),
                 );
-                Self::AddVideosToQueue(videos).apply_sound_action(player);
-                Self::Next(1).apply_sound_action(player);
+                player.list.clear();
+                player.current = 0;
+                player.music_status.clear();
+                player.sink.stop();
+                player.radio_enabled = true;
+                Self::AddVideoUnary(video).apply_sound_action(player);
+            }
+            Self::AddRadioContinuation(videos) => {
+                let db = DATABASE.read().unwrap();
+                for v in videos {
+                    if player.list.iter().any(|e| e.video_id == v.video_id) {
+                        continue;
+                    }
+                    Self::insert(
+                        player,
+                        v.video_id.clone(),
+                        if db.iter().any(|e| e.video_id == v.video_id) {
+                            MusicDownloadStatus::Downloaded
+                        } else {
+                            MusicDownloadStatus::NotDownloaded
+                        },
+                    );
+                    player.list.push(v);
+                }
             }
         }
     }

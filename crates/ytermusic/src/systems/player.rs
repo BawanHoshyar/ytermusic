@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::atomic::Ordering,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use common_structs::MusicDownloadStatus;
@@ -8,16 +11,20 @@ use flume::{unbounded, Receiver, Sender};
 use log::error;
 use player::{PlayError, Player, PlayerOptions};
 
-use ytpapi2::YoutubeMusicVideoRef;
+use ytpapi2::{YoutubeMusicInstance, YoutubeMusicVideoRef};
 
 use crate::{
     consts::{CACHE_DIR, CONFIG},
     errors::{handle_error, handle_error_option},
     structures::{media::Media, sound_action::SoundAction},
     systems::DOWNLOAD_MANAGER,
-    term::{list_selector::ListSelector, playlist::PLAYER_RUNNING, ManagerMessage, Screens},
+    term::{list_selector::ListSelector, ManagerMessage, Screens},
     DATABASE,
 };
+
+/// True while a song is loaded in the player. Lives here (rather than on the
+/// removed playlist screen) so other systems can cheaply check playback state.
+pub static PLAYER_RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub struct PlayerState {
     pub goto: Screens,
@@ -33,6 +40,16 @@ pub struct PlayerState {
     pub soundaction_receiver: Receiver<SoundAction>,
     pub stream_error_receiver: Receiver<PlayError>,
     last_download_list: Vec<String>,
+    /// Smoothed equalizer bar heights in `[0.0, 1.0]`, driven by `update_equalizer`.
+    pub eq_bars: Vec<f32>,
+    /// Reference instant used to animate the equalizer independently of frame rate.
+    eq_start: std::time::Instant,
+    /// Shared YouTube Music client used to fetch autoplay/radio songs.
+    pub radio_api: Option<Arc<YoutubeMusicInstance>>,
+    /// When true, the queue is auto-extended with similar songs as it nears its end.
+    pub radio_enabled: bool,
+    /// Guard so only one radio fetch is in flight at a time.
+    radio_fetching: Arc<AtomicBool>,
 }
 
 impl PlayerState {
@@ -60,12 +77,43 @@ impl PlayerState {
             stream_error_receiver,
             soundaction_sender,
             sink,
-            goto: Screens::Playlist,
+            goto: Screens::Search,
             list: Vec::new(),
             current: 0,
             rtcurrent: None,
             last_download_list: Vec::new(),
+            eq_bars: Vec::new(),
+            eq_start: std::time::Instant::now(),
+            radio_api: None,
+            radio_enabled: false,
+            radio_fetching: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Advance the equalizer animation toward new targets and return the current
+    /// smoothed bar heights. When `playing` is false the bars decay to a flat
+    /// resting line. `count` is the number of bars to render.
+    pub fn update_equalizer(&mut self, count: usize, playing: bool) -> &[f32] {
+        if self.eq_bars.len() != count {
+            self.eq_bars.resize(count, 0.0);
+        }
+        let t = self.eq_start.elapsed().as_secs_f32();
+        for (i, bar) in self.eq_bars.iter_mut().enumerate() {
+            let target = if playing {
+                let fi = i as f32;
+                // Layer a few sines at different rates so neighbouring bars move
+                // out of phase and the whole row looks organic rather than uniform.
+                let a = (t * 3.0 + fi * 0.7).sin();
+                let b = (t * 5.3 + fi * 1.3).sin();
+                let c = (t * 8.1 + fi * 0.45).sin();
+                (0.5 + 0.25 * a + 0.15 * b + 0.1 * c).clamp(0.06, 1.0)
+            } else {
+                0.04
+            };
+            // Smooth toward the target for fluid motion.
+            *bar += (target - *bar) * 0.35;
+        }
+        &self.eq_bars
     }
 
     pub fn current(&self) -> Option<&YoutubeMusicVideoRef> {
@@ -98,6 +146,7 @@ impl PlayerState {
 
     pub fn update(&mut self) {
         PLAYER_RUNNING.store(self.current().is_some(), Ordering::SeqCst);
+        self.maybe_extend_radio();
         self.update_controls();
         self.handle_stream_errors();
         if self.current > self.list.len() {
@@ -182,6 +231,49 @@ impl PlayerState {
             self.last_download_list = new_ids;
             DOWNLOAD_MANAGER.set_download_list(to_download);
         }
+    }
+
+    /// When autoplay is on and the queue is running low, fetch more similar
+    /// songs (YouTube Music radio) seeded from the current track and append
+    /// them. Re-seeding from the current song each time keeps autoplay endless
+    /// without tracking continuation state. Retries a few times, then gives up.
+    fn maybe_extend_radio(&self) {
+        if !self.radio_enabled {
+            return;
+        }
+        let Some(api) = self.radio_api.clone() else {
+            return;
+        };
+        if self.list.len().saturating_sub(self.current) > 3 {
+            return;
+        }
+        if self.radio_fetching.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(seed) = self.current().map(|v| v.video_id.clone()) else {
+            self.radio_fetching.store(false, Ordering::SeqCst);
+            return;
+        };
+        let sender = self.soundaction_sender.clone();
+        let fetching = self.radio_fetching.clone();
+        tokio::task::spawn(async move {
+            let mut songs = None;
+            for _ in 0..3 {
+                match api.get_radio(&seed, 0).await {
+                    Ok(v) if !v.is_empty() => {
+                        songs = Some(v);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => error!("radio fetch error: {e:?}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            if let Some(v) = songs {
+                let _ = sender.send(SoundAction::AddRadioContinuation(v));
+            }
+            fetching.store(false, Ordering::SeqCst);
+        });
     }
 
     fn handle_stream_errors(&self) {

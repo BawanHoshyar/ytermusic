@@ -34,13 +34,7 @@ pub struct MusicPlayerConfig {
     pub initial_volume: u8,
     #[serde(default = "default_true")]
     pub dbus: bool,
-    #[serde(default = "default_true")]
-    pub hide_channels_on_homepage: bool,
-    #[serde(default = "default_false")]
-    pub hide_albums_on_homepage: bool,
-    #[serde(default = "enable_volume_slider")]
-    pub volume_slider: bool,
-    /// Whether to shuffle playlists before playing
+    /// Whether to shuffle the queue when pressing `s`
     #[serde(default)]
     pub shuffle: bool,
     #[serde(default = "default_paused_style", with = "StyleDef")]
@@ -83,8 +77,6 @@ struct StyleDef {
 impl Default for MusicPlayerConfig {
     fn default() -> Self {
         Self {
-            hide_albums_on_homepage: default_false(),
-            hide_channels_on_homepage: default_true(),
             dbus: default_true(),
             initial_volume: default_volume(),
             shuffle: Default::default(),
@@ -98,49 +90,41 @@ impl Default for MusicPlayerConfig {
             text_error_style: default_error_style(),
             text_searching_style: default_searching_style(),
             text_downloading_style: default_downloading_style(),
-            volume_slider: enable_volume_slider(),
         }
     }
 }
 
+// Tokyo Night palette (Omarchy default theme).
 fn default_searching_style() -> Style {
-    Style::default().fg(Color::LightCyan)
+    Style::default().fg(Color::Rgb(0x7d, 0xcf, 0xff)) // cyan
 }
 
 fn default_error_style() -> Style {
-    Style::default().fg(Color::Red)
+    Style::default().fg(Color::Rgb(0xf7, 0x76, 0x8e)) // red
 }
 
 fn parallel_downloads() -> u16 {
     4
 }
 
-fn default_false() -> bool {
-    false
-}
-
 fn default_true() -> bool {
     true
 }
 
-fn enable_volume_slider() -> bool {
-    true
-}
-
 fn default_paused_style() -> Style {
-    Style::default().fg(Color::Yellow)
+    Style::default().fg(Color::Rgb(0xe0, 0xaf, 0x68)) // yellow
 }
 
 fn default_playing_style() -> Style {
-    Style::default().fg(Color::Green)
+    Style::default().fg(Color::Rgb(0x9e, 0xce, 0x6a)) // green
 }
 
 fn default_nomusic_style() -> Style {
-    Style::default().fg(Color::White)
+    Style::default().fg(Color::Rgb(0xc0, 0xca, 0xf5)) // foreground
 }
 
 fn default_downloading_style() -> Style {
-    Style::default().fg(Color::Blue)
+    Style::default().fg(Color::Rgb(0x7a, 0xa2, 0xf7)) // blue
 }
 
 fn default_volume() -> u8 {

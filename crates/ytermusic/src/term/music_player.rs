@@ -5,7 +5,6 @@ use rand::seq::SliceRandom;
 use ratatui::widgets::{Block, Borders, Gauge};
 
 use crate::{
-    consts::CONFIG,
     structures::{
         app_status::{AppStatusExt, MusicDownloadStatusExt},
         sound_action::SoundAction,
@@ -15,9 +14,21 @@ use crate::{
 };
 
 use super::{
-    rect_contains, relative_pos, split_x, split_y, vertical_gauge::VerticalGauge, EventResponse,
-    ManagerMessage, Screen, Screens,
+    rect_contains, relative_pos, split_y, visualizer::Equalizer, EventResponse, ManagerMessage,
+    Screen, Screens,
 };
+
+/// Height (in rows, borders included) reserved for the equalizer band, scaled
+/// down on short terminals and dropped entirely when there is no room.
+fn equalizer_height(available: u16) -> u16 {
+    if available >= 16 {
+        8
+    } else if available >= 11 {
+        5
+    } else {
+        0
+    }
+}
 
 impl PlayerState {
     pub fn activate(&mut self, index: usize) {
@@ -42,8 +53,8 @@ impl Screen for PlayerState {
     ) -> EventResponse {
         let x = mouse_event.column;
         let y = mouse_event.row;
-        let [top_rect, bottom] = split_y(*frame_data, 3);
-        let [list_rect, volume_rect] = split_x(top_rect, 10);
+        let [main_rect, bottom] = split_y(*frame_data, 3);
+        let [list_rect, _eq_rect] = split_y(main_rect, equalizer_height(main_rect.height));
         if let MouseEventKind::Down(_) = &mouse_event.kind {
             if rect_contains(&list_rect, x, y, 1) {
                 let (_, y) = relative_pos(&list_rect, x, y, 1);
@@ -64,24 +75,14 @@ impl Screen for PlayerState {
                         .seek_to(std::time::Duration::from_millis(new_position));
                 }
             }
-            if rect_contains(&volume_rect, x, y, 1) {
-                let (_, y) = relative_pos(&volume_rect, x, y, 1);
-                let size = volume_rect.height as usize - 2;
-                let percent = 100. - y as f64 / size as f64 * 100.;
-                self.sink.set_volume(percent as i32)
-            }
         } else if let MouseEventKind::ScrollUp = &mouse_event.kind {
-            if rect_contains(&volume_rect, x, y, 1) {
-                SoundAction::Plus.apply_sound_action(self);
-            } else if rect_contains(&bottom, x, y, 1) {
+            if rect_contains(&bottom, x, y, 1) {
                 SoundAction::Forward.apply_sound_action(self);
             } else {
                 self.list_selector.scroll_up();
             }
         } else if let MouseEventKind::ScrollDown = &mouse_event.kind {
-            if rect_contains(&volume_rect, x, y, 1) {
-                SoundAction::Minus.apply_sound_action(self);
-            } else if rect_contains(&bottom, x, y, 1) {
+            if rect_contains(&bottom, x, y, 1) {
                 SoundAction::Backward.apply_sound_action(self);
             } else {
                 self.list_selector.scroll_down();
@@ -173,9 +174,9 @@ impl Screen for PlayerState {
     }
 
     fn render(&mut self, f: &mut ratatui::Frame) {
-        let render_volume_slider = CONFIG.player.volume_slider;
-        let [top_rect, progress_rect] = split_y(f.size(), 3);
-        let [list_rect, volume_rect] = split_x(top_rect, if render_volume_slider { 10 } else { 0 });
+        let [main_rect, progress_rect] = split_y(f.size(), 3);
+        let eq_height = equalizer_height(main_rect.height);
+        let [list_rect, eq_rect] = split_y(main_rect, eq_height);
         let colors = if self.sink.is_paused() {
             AppStatus::Paused
         } else if self.sink.is_finished() {
@@ -184,13 +185,20 @@ impl Screen for PlayerState {
             AppStatus::Playing
         }
         .style();
-        if render_volume_slider {
+        if eq_height > 0 {
+            let playing = !self.sink.is_paused() && !self.sink.is_finished();
+            let eq_title = self
+                .current()
+                .map(|x| format!(" {} ", to_bidi_string(&x.to_string())))
+                .unwrap_or_else(|| " No music playing ".to_owned());
+            let bar_count = (((eq_rect.width.saturating_sub(2)) as usize + 1) / 2).max(1);
+            let levels = self.update_equalizer(bar_count, playing);
             f.render_widget(
-                VerticalGauge::default()
-                    .block(Block::default().title(" Volume ").borders(Borders::ALL))
-                    .gauge_style(colors)
-                    .ratio((self.sink.volume() as f64 / 100.).clamp(0.0, 1.0)),
-                volume_rect,
+                Equalizer::new(levels)
+                    .block(Block::default().title(eq_title).borders(Borders::ALL))
+                    .base_style(colors)
+                    .gradient(playing),
+                eq_rect,
             );
         }
         let current_time = self.sink.elapsed().as_secs();

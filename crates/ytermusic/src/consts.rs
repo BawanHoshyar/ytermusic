@@ -38,13 +38,19 @@ Options:
         --fix-db            Fix the database in cache
         --clear-cache       Erase all the files in cache
 
+YTerMusic opens on the search screen. Search a song and press Enter to play it;
+similar songs are then auto-queued (YouTube Music radio) and keep playing until
+you search and play another song. Use CTRL + Enter to add a song to the current
+queue instead of starting a new radio.
+
 Shortcuts:
         Use your mouse to click in lists if your terminal has mouse support
+        Enter                     play the selected song (starts a fresh radio)
+        CTRL + Enter              add the selected song to the current queue
         Space                     play/pause
-        Enter                     select a playlist or a music
         f                         search
-        s                         shuffle
-        r                         remove a music from the main playlist
+        s                         shuffle the queue
+        r                         remove a song from the queue
         Arrow Right or >          skip 5 seconds
         Arrow Left or <           go back 5 seconds
         CTRL + Arrow Right (>)    go to the next song
